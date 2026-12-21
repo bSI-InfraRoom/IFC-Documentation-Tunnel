@@ -595,9 +595,13 @@
 			var sidebarBaseUrl = '';    // Full URL of the document loaded into sidebar
 			var contentBaseUrl = '';    // Full URL of the document loaded into content-area
 
-			// Navigation history for browser back/forward support
-			var navHistory = [];        // Stack of {href, tocPath} entries
-			var navIndex = -1;          // Current position in the stack
+			// Monotonic navigation ids. Every render bumps navSeq; async fetch callbacks
+			// capture it and bail out when it has moved on, so stale responses can never
+			// overwrite the current page. clickSeq additionally guards the async link/
+			// redirect resolution kicked off by clicks (bumped on every click and on
+			// every hashchange, so back/forward cancels a pending click redirect).
+			var navSeq = 0;
+			var clickSeq = 0;
 
 			// Detect if fetch works for local HTML files (file:// protocol blocks fetch)
 			var canFetchLocal = location.protocol !== 'file:';
@@ -747,7 +751,7 @@
 			  * Load a toc file into the sidebar via fetch.
 			  * Returns a promise that resolves when the sidebar DOM is populated.
 			  */
-			function loadSidebar(tocPath) {
+			function loadSidebar(tocPath, nav) {
 				if (!tocPath) {
 					sidebarBaseUrl = '';
 					sidebar.innerHTML = '<div class="credits"><p class="small"></p></div>';
@@ -757,10 +761,12 @@
 				sidebar.innerHTML = '<div class="loading">Loading...</div>';
 				return fetch(baseFetch('/' + tocPath))
 					.then(function (r) {
+						if (nav !== navSeq) return null; // superseded by a newer navigation
 						if (!r.ok) throw new Error('Not found: ' + tocPath);
 						return r.text();
 					})
 					.then(function (html) {
+						if (nav !== navSeq || html === null) return;
 						var parser = new DOMParser();
 						var doc = parser.parseFromString(html, 'text/html');
 						var menu = doc.querySelector('.menu');
@@ -771,6 +777,7 @@
 						}
 					})
 					.catch(function () {
+						if (nav !== navSeq) return;
 						sidebar.innerHTML = '<div class="credits"><p class="small"></p></div>';
 					});
 			}
@@ -785,9 +792,16 @@
 					return;
 				}
 				// Account for the iframe's internal body default margin (8px) by sizing the iframe slightly smaller
+				// name="index" matches the frameset name the content pages address in
+				// their parent.index.location.replace(toc-#.htm#section) stubs, so the
+				// sidebar follows the content where cross-frame access is allowed.
+				// No sandbox: a sandboxed frame cannot navigate sibling frames, which
+				// would kill every target="info" toc link, and under file:// it also
+				// cannot load the local ifc-styles.css (unstyled sidebar). Under
+				// file:// every cross-frame script access throws anyway (per-file
+				// opaque origins), so sandboxing adds no protection here.
 				sidebar.innerHTML =
-					'<iframe src="' + tocPath + '" style="width:100%;height:100%;border:none; overflow: auto;display: block;" ' +
-					'sandbox="allow-same-origin"></iframe>';
+					'<iframe src="' + tocPath + '" name="index" style="width:100%;height:100%;border:none; overflow: auto;display: block;"></iframe>';
 				var iframe = sidebar.querySelector('iframe');
 				iframe.onload = function () {
 					var iframeDoc = iframe.contentDocument;
@@ -1031,15 +1045,17 @@
 			/**
 			 * Load a content page into the main area via fetch.
 			 */
-			function loadContent(href) {
+			function loadContent(href, nav, frag) {
 				contentBaseUrl = location.origin + docRootPath + '/' + href;
 				contentArea.innerHTML = '<div class="loading">Loading...</div>';
 				fetch(baseFetch('/' + href))
 					.then(function (r) {
+						if (nav !== navSeq) return null; // superseded by a newer navigation
 						if (!r.ok) throw new Error('Failed to load: ' + href);
 						return r.text();
 					})
 					.then(function (html) {
+						if (nav !== navSeq || html === null) return;
 						var parser = new DOMParser();
 						var doc = parser.parseFromString(html, 'text/html');
 
@@ -1061,11 +1077,14 @@
 						}
 
 					// Clone body content and strip <script> tags to prevent
-						// embedded navigation scripts (parent.index.location.replace) from running
+						// embedded navigation scripts (parent.index.location.replace) from running.
+						// Also strip <noscript>: DOMParser parses with scripting disabled, so
+						// noscript bodies become real element nodes that would render (e.g.
+						// cover.htm's "enable JavaScript" banner) inside the SPA.
 						var bodyClone = doc.body ? doc.body.cloneNode(true) : null;
 						if (bodyClone) {
-							var scripts = bodyClone.querySelectorAll('script');
-							scripts.forEach(function (s) { s.parentNode.removeChild(s); });
+							var junk = bodyClone.querySelectorAll('script, noscript');
+							junk.forEach(function (s) { s.parentNode.removeChild(s); });
 						}
 						contentArea.innerHTML = bodyClone ? bodyClone.innerHTML : '';
 
@@ -1085,13 +1104,16 @@
 
 						// Replace image map inheritance diagrams with CSS tiered diagrams
 						loadInheritanceIndex(function () {
+							if (nav !== navSeq) return; // page changed while indexes loaded
 							replaceInheritanceImageMaps();
-							attachContentLinkListeners();
 							// Scroll sidebar to the current section after everything is rendered
 							scrollToSidebarAnchor(sidebarAnchor);
+							// Scroll content to any target fragment (bibliography entries etc.)
+							scrollToContentAnchor(frag);
 						});
 					})
 					.catch(function (err) {
+						if (nav !== navSeq) return;
 						contentArea.innerHTML = '<div class="error">Error: ' + err.message + '</div>';
 					});
 			}
@@ -1132,80 +1154,139 @@
 			}
 
 			/**
-			 * Navigate to a page using hash-based routing.
-			 * The URL format is: index-new.htm#/schema/chapter-1.htm
-			 * This works with any server (no rewrite config needed) and
-			 * supports browser back/forward natively.
+			 * Scroll the content area so the element with the given id/name is visible.
+			 * Used for in-content citation links like bibliography.htm#iso-10303-42.
 			 */
-			function navigateTo(href, tocPath, searchState) {
-				var resolvedHref = normalizeHref(href, null);
-				var resolvedToc = tocPath || resolveTocPath(resolvedHref);
-
-				// If we're not at the end of the stack, truncate forward entries
-				if (navIndex < navHistory.length - 1) {
-					navHistory = navHistory.slice(0, navIndex + 1);
-				}
-				navHistory.push({ href: resolvedHref, tocPath: resolvedToc });
-				navIndex = navHistory.length - 1;
-
-				// Update browser URL with hash fragment
-				var hashPart = encodeURIComponent(resolvedHref);
-				var newHash = '#' + hashPart;
-				if (window.location.hash !== newHash) {
-					window.location.hash = newHash;
-				}
-
-				// Load content and sidebar
-				if (canFetchLocal) {
-					loadContent(resolvedHref);
-					loadSidebar(resolvedToc);
-				} else {
-					// file:// fallback: iframe approach
-					contentArea.innerHTML =
-						'<iframe src="/' + resolvedHref + '" style="width:100%;height:100%;border:none;" ' +
-						'sandbox="allow-same-origin"></iframe>';
-					loadSidebarIframe(resolvedToc);
-				}
+			function scrollToContentAnchor(frag) {
+				if (!frag) return;
+				var esc;
+				try { esc = (window.CSS && CSS.escape) ? CSS.escape(frag) : frag.replace(/[^\w.-]/g, ''); } catch (e) { return; }
+				var target = null;
+				try {
+					target = contentArea.querySelector('[id="' + esc + '"], [name="' + esc + '"]');
+				} catch (e) {}
+				if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
 			}
 
 			/**
-			 * Attach click listeners to .listing-link elements inside loaded content.
+			 * Navigate to a page by updating the URL hash. Rendering is left to
+			 * handleHashNavigation via the hashchange event, so clicks and browser
+			 * back/forward always take the exact same path and load exactly once.
+			 * The browser history *is* the navigation history — no parallel stack.
 			 */
-			function attachContentLinkListeners() {
-				contentArea.addEventListener('click', function (event) {
-					// Match both <a> links and <area> elements in image maps.
-					// <area> elements resolve their relative hrefs against the wrong
-					// base URL if not intercepted (the browser uses index-new.htm as
-					// base instead of the loaded content page URL).
-					var target = event.target.closest('.content-area a[href], .content-area area[href]');
-					if (!target) return;
-					event.preventDefault();
-					var href = normalizeHref(target.getAttribute('href'), target);
-					// Resolve link/ redirect pages to actual content paths
-					if (/^link\/.*\.htm$/i.test(href)) {
-						fetch(baseFetch('/' + href))
-							.then(function (r) { return r.text(); })
-							.then(function (html) {
-								var parser = new DOMParser();
-								var doc = parser.parseFromString(html, 'text/html');
-								var infoFrame = doc.querySelector('frame[name="info"]');
-								var redirectSrc = '';
-								if (infoFrame) redirectSrc = infoFrame.getAttribute('src');
-								else {
-									var firstFrame = doc.querySelector('frame[src]');
-									if (firstFrame) redirectSrc = firstFrame.getAttribute('src');
-								}
-								if (redirectSrc) navigateTo(new URL(redirectSrc, docRootUrl + href).href);
-								else navigateTo(href);
-							})
-							.catch(function () {
-								navigateTo(href);
-							});
-						return;
-					}
-					navigateTo(href);
-				});
+			function navigateTo(href, frag) {
+				var raw = String(href);
+				var m = /#(.+)$/.exec(raw);
+				if (m) frag = frag || m[1];
+				var resolvedHref = normalizeHref(href, null);
+				// Carry any target fragment (e.g. bibliography.htm#RFC-3986 citations)
+				// inside the encoded hash so handleHashNavigation can scroll to it.
+				var newHash = '#' + encodeURIComponent(resolvedHref + (frag ? '#' + frag : ''));
+				if (window.location.hash === newHash) {
+					// Hash unchanged → no hashchange will fire → render directly.
+					renderPage(resolvedHref, frag);
+					return;
+				}
+				window.location.hash = newHash;
 			}
+
+			/**
+			 * The single render path for both clicks and hash navigation.
+			 * A null tocPath means "no sidebar" (cover, foreword, templates, …) —
+			 * it must never block rendering of the content itself.
+			 */
+			function renderPage(href, frag) {
+				var nav = ++navSeq;
+				var tocPath = resolveTocPath(href);
+				if (canFetchLocal) {
+					loadContent(href, nav, frag);
+					loadSidebar(tocPath, nav);
+				} else {
+					// file:// fallback: plain named iframes (docRootPath makes the src
+					// correct), mirroring the original frameset:
+					// - name="info" lets the toc pages' target="info" links and the
+					//   content pages' own cross-references navigate this frame natively.
+					//   A sandbox (any value) blocks navigating sibling frames — every
+					//   sidebar and content link would be dead — and under file:// it
+					//   also blocks loading the local ifc-styles.css.
+					// - No sandbox also means scripting is enabled, so the <noscript>
+					//   "enable JavaScript" banner in cover.htm stays hidden.
+					// - Hijack risk is nil under file://: every cross-frame script
+					//   access (parent.index…, details-shim) throws SecurityError due
+					//   to per-file opaque origins; the stubs die silently.
+					contentArea.innerHTML =
+						'<iframe src="' + docRootPath + '/' + href + (frag ? '#' + frag : '') + '" name="info" style="width:100%;height:100%;border:none;"></iframe>';
+					loadSidebarIframe(tocPath);
+				}
+				// Search is not tracked in history — always hide search results on nav
+				hideSearchPanel();
+			}
+
+			function hideSearchPanel() {
+				if (searchResultsPanel) searchResultsPanel.style.display = 'none';
+				searchActive = false;
+				var dc = getDefaultContent();
+				if (dc && dc.p) dc.p.style.display = '';
+				if (dc && dc.img) dc.img.style.display = '';
+			}
+
+			/**
+			 * Fetch a link/*.htm frameset stub and resolve the content page it embeds.
+			 * Resolves to a document-root-relative path, or null if no frame is found.
+			 */
+			function resolveLinkRedirect(path) {
+				return fetch(baseFetch('/' + path))
+					.then(function (r) {
+						if (!r.ok) throw new Error('Not found: ' + path);
+						return r.text();
+					})
+					.then(function (html) {
+						var parser = new DOMParser();
+						var doc = parser.parseFromString(html, 'text/html');
+						var infoFrame = doc.querySelector('frame[name="info"]');
+						var redirectSrc = '';
+						if (infoFrame) redirectSrc = infoFrame.getAttribute('src');
+						else {
+							var firstFrame = doc.querySelector('frame[src]');
+							if (firstFrame) redirectSrc = firstFrame.getAttribute('src');
+						}
+						if (!redirectSrc) return null;
+						return normalizeHref(new URL(redirectSrc, docRootUrl + path).href);
+					});
+			}
+
+			/**
+			 * Click interception for links/areas inside loaded content. Registered once —
+			 * event delegation means no re-attaching after each content load (previously
+			 * a new listener accumulated per navigation).
+			 */
+			contentArea.addEventListener('click', function (event) {
+				// Match both <a> links and <area> elements in image maps.
+				// <area> elements resolve their relative hrefs against the wrong
+				// base URL if not intercepted (the browser uses index-new.htm as
+				// base instead of the loaded content page URL).
+				var target = event.target.closest('.content-area a[href], .content-area area[href]');
+				if (!target) return;
+				event.preventDefault();
+				var seq = ++clickSeq;
+				var rawHref = target.getAttribute('href');
+				var fragMatch = /#(.+)$/.exec(rawHref);
+				var href = normalizeHref(rawHref, target);
+				// Resolve link/ redirect pages to actual content paths
+				if (/^link\/.*\.htm$/i.test(href)) {
+					resolveLinkRedirect(href)
+						.then(function (resolved) {
+							if (seq !== clickSeq) return; // user navigated on since this click
+							navigateTo(resolved || href, fragMatch ? fragMatch[1] : '');
+						})
+						.catch(function () {
+							if (seq !== clickSeq) return;
+							navigateTo(href, fragMatch ? fragMatch[1] : '');
+						});
+					return;
+				}
+				navigateTo(href, fragMatch ? fragMatch[1] : '');
+			});
 
 			/**
 			 * Main click handler: intercepts clicks on top-bar links.
@@ -1235,28 +1316,18 @@
 
 			/**
 			 * Handle initial page load and hash changes (back/forward).
-			 * Hash-based routing uses the hashchange event for navigation
-			 * and checks the initial hash on page load.
+			 * This is the single navigation/render path: navigateTo() only updates
+			 * the hash, so clicks and back/forward behave identically and never
+			 * double-load. Any page renders regardless of whether it has a sidebar.
 			 */
 			function handleHashNavigation() {
+				clickSeq++; // cancel any pending click-initiated link/ redirect resolution
+
 				var hash = window.location.hash.replace(/^#/, '');
 				if (!hash) {
-					// No hash — set default without changing URL
-					var coverHref = 'cover.htm';
-					var coverToc = resolveTocPath(coverHref);
-					if (navIndex < 0) {
-						navHistory.push({ href: coverHref, tocPath: coverToc });
-						navIndex = 0;
-					}
-					if (canFetchLocal) {
-						loadContent(coverHref);
-						loadSidebar(coverToc);
-					} else {
-						contentArea.innerHTML =
-							'<iframe src="/' + coverHref + '" style="width:100%;height:100%;border:none;" ' +
-							'sandbox="allow-same-origin"></iframe>';
-						loadSidebarIframe(coverToc);
-					}
+					// No hash (initial load, or back past the first entry) — render the
+					// cover without rewriting the URL.
+					renderPage('cover.htm');
 					return;
 				}
 
@@ -1267,89 +1338,50 @@
 					path = path.substring(0, qIdx);
 				}
 
-				path = decodeURIComponent(path);
+				try {
+					path = decodeURIComponent(path);
+				} catch (e) { /* malformed percent-encoding — keep raw */ }
+				// Split off any target fragment (navigateTo encodes it inside the hash,
+				// e.g. #bibliography.htm%23iso-10303-42 → bibliography.htm#iso-10303-42)
+				var frag = '';
+				var hashIdx = path.indexOf('#');
+				if (hashIdx >= 0) {
+					frag = path.substring(hashIdx + 1);
+					path = path.substring(0, hashIdx);
+				}
 				// Strip docRootPath prefix (e.g., repo name on GitHub Pages)
 				// Use docRootPath here (pathname-only) since path is already a relative pathname
 				if (docRootPath && path.indexOf(docRootPath) === 0) {
 					path = path.substring(docRootPath.length);
 				}
 				path = path.replace(/^\//, '');
-				if (path === 'index-new.htm') return;
+				if (path === 'index-new.htm') path = 'cover.htm';
 
-				// Resolve link/ redirect pages to actual content paths
-				if (/^link\/.*\.htm$/i.test(path)) {
-					fetch(baseFetch('/' + path))
-						.then(function (r) { return r.text(); })
-						.then(function (html) {
-							var parser = new DOMParser();
-							var doc = parser.parseFromString(html, 'text/html');
-							var infoFrame = doc.querySelector('frame[name="info"]');
-							var redirectSrc = '';
-							if (infoFrame) redirectSrc = infoFrame.getAttribute('src');
-							else {
-								var firstFrame = doc.querySelector('frame[src]');
-								if (firstFrame) redirectSrc = firstFrame.getAttribute('src');
-							}
-							if (redirectSrc) {
-								var resolved = new URL(redirectSrc, path).pathname;
-								if (docRootPath) resolved = resolved.substring(resolved.indexOf(docRootPath) + docRootPath.length);
-								resolved = resolved.replace(/^\//, '');
-								var t = resolveTocPath(resolved);
-								navHistory.push({ href: resolved, tocPath: t });
-								navIndex = navHistory.length - 1;
-								loadContent(resolved);
-								loadSidebar(t);
-							} else {
-								loadContent(path);
-								loadSidebar(resolveTocPath(path));
-							}
-						})
-						.catch(function () {
-							loadContent(path);
-							loadSidebar(resolveTocPath(path));
-						});
+				// Resolve link/ redirect pages to their actual content paths so the URL
+				// and rendering match what the click path would have produced.
+				if (canFetchLocal && /^link\/.*\.htm$/i.test(path)) {
+					var nav = ++navSeq;
+					resolveLinkRedirect(path).then(function (resolved) {
+						if (nav !== navSeq) return; // user navigated on while resolving
+						if (resolved) {
+							// Swap the stale redirect-stub entry for the real target so
+							// back/forward never re-traverses the stub. replaceState is
+							// used (not location.replace) because it does NOT fire
+							// hashchange — this function is already running.
+							try {
+								history.replaceState(null, '', '#' + encodeURIComponent(resolved));
+							} catch (e) { /* leave stale hash; render anyway */ }
+							path = resolved;
+						}
+						renderPage(path, frag);
+					}).catch(function () {
+						if (nav !== navSeq) return;
+						renderPage(path, frag);
+					});
 					return;
 				}
 
-				var tocPath = resolveTocPath(path);
-				if (tocPath !== null) {
-					// Find matching entry in nav history (for back/forward)
-					var foundIndex = -1;
-					for (var h = navHistory.length - 1; h >= 0; h--) {
-						if (navHistory[h].href === path) {
-							foundIndex = h;
-							break;
-						}
-					}
-					if (foundIndex >= 0) {
-						// Found existing entry — move to it (back or forward)
-						navIndex = foundIndex;
-					} else {
-						// New page — push and advance
-						if (navIndex < navHistory.length - 1) {
-							navHistory = navHistory.slice(0, navIndex + 1);
-						}
-						navHistory.push({ href: path, tocPath: tocPath });
-						navIndex = navHistory.length - 1;
-					}
-
-					if (canFetchLocal) {
-						loadContent(path);
-						loadSidebar(tocPath);
-					} else {
-						contentArea.innerHTML =
-							'<iframe src="/' + path + '" style="width:100%;height:100%;border:none;" ' +
-							'sandbox="allow-same-origin"></iframe>';
-						loadSidebarIframe(tocPath);
-					}
-				}
-
-				// Search is not tracked in history — always hide search results on nav
-				if (searchResultsPanel) searchResultsPanel.style.display = 'none';
-				searchActive = false;
-				var dc = getDefaultContent();
-				if (dc && dc.p) dc.p.style.display = '';
-				if (dc && dc.img) dc.img.style.display = '';
+				renderPage(path, frag);
 			}
 
 			// Listen for hash changes (browser back/forward)
@@ -1369,6 +1401,7 @@
 
 			function stripHtml(html) {
 				var text = html.replace(/<script[\s\S]*?<\/script>/gi, '')
+					.replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
 					.replace(/<style[\s\S]*?<\/style>/gi, '')
 					.replace(/<!\-\-[\s\S]*?\-\->/g, '');
 				text = text.replace(/<\/?(?:p|div|tr|li|h[1-6]|br|section|details|summary|blockquote|ul|ol)[^>]*>/gi, '\n')

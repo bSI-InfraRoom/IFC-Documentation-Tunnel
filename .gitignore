@@ -1,0 +1,12 @@
+# graphify: regenerable cache and dated graph snapshots (rebuild with `graphify update`, ~8min).
+# Graph outputs are tracked; cache/, dated snapshots, the local interpreter
+# pointer (.graphify_python - an absolute path) and the partition cache are not.
+# Patterns use **/ because graphify runs inside 4_4_0_0/general/HTML/ here,
+# not at the repo root (ifc-reactor equivalent); a bare-slash pattern like
+# "graphify-out/cache/" would only match a repo-root graphify-out.
+**/graphify-out/cache/
+**/graphify-out/20??-??-??/
+**/graphify-out/.graphify_partition_cache.json
+# unanchored (no slash) → matches at any depth: covers graphify-out/.graphify_python
+# and the stray interpreter pointer beside graphify-out/
+.graphify_python
