@@ -68,6 +68,19 @@
 			}
 
 			/**
+			 * True if the href targets an HTML page the SPA can render (or the
+			 * pane's own document via a bare #fragment). Everything else — raw
+			 * downloads like ../../XML/IFC4X4.xsd, ../../EXPRESS/*.exp,
+			 * pset/qto *.xml, *.xlsx — is a file, not a route: the browser must
+			 * fetch it natively (render, download, or target="_blank").
+			 */
+			function isHtmlTarget(href) {
+				if (href.charAt(0) === '#') return true;
+				var path = href.replace(/[#?].*$/, '');
+				return /\.html?$/i.test(path);
+			}
+
+			/**
 			 * True for clicks the browser should handle natively (new tab /
 			 * new window / background tab): modifier click or non-primary button.
 			 */
@@ -115,6 +128,22 @@
 					if (!raw || /^\s*(?:javascript|mailto|tel):/i.test(raw)) continue;
 					if (isRewrittenHref(raw)) continue; // idempotent across re-runs
 					if (isExternalHref(raw)) continue; // external: native new tab is correct
+					if (!isHtmlTarget(raw)) {
+						// Raw-file link (.xsd/.exp/.xml/.xlsx/…): not an SPA route —
+						// leave it native (render/download/target preserved). Only
+						// fix the base: injected pages resolve relative hrefs
+						// against the shell URL, not the loaded page's URL, so
+						// absolutize against the pane's own document.
+						if (raw.charAt(0) !== '#') {
+							var fileBase = el.closest('.sidebar') ? sidebarBaseUrl
+								: el.closest('.content-area') ? contentBaseUrl
+								: docRootUrl;
+							if (fileBase) {
+								try { el.setAttribute('href', new URL(raw, fileBase).href); } catch (e) {}
+							}
+						}
+						continue;
+					}
 					var fragMatch = /#(.+)$/.exec(raw);
 					var frag = fragMatch ? fragMatch[1] : '';
 					var rootPath = normalizeHref(raw, el);
@@ -748,6 +777,9 @@
 				if (wantsNativeOpen(event)) return;
 				var rawHref = el.getAttribute('href');
 				if (isExternalHref(rawHref) || isRewrittenHref(rawHref)) return;
+				// Raw-file links (.xsd/.exp/.xml/.xlsx) are not routes — let the
+				// browser fetch them natively (honors target, e.g. new tab).
+				if (!isHtmlTarget(rawHref)) return;
 				event.preventDefault();
 				var fragMatch = /#(.+)$/.exec(rawHref);
 				navigateTo(normalizeHref(rawHref, el), fragMatch ? fragMatch[1] : '');
