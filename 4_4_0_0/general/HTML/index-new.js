@@ -366,9 +366,11 @@
 					var map = contentArea.querySelector('map[name="' + mapName + '"]');
 					if (!map) continue;
 
-					// Extract area data from the map
+					// Extract area data from the map. Root entities (IfcActorRole,
+					// …) ship an EMPTY map with their single-box PNG — that's fine:
+					// the chain below then holds only the entity itself, and
+					// findEntityHref resolves its link from the path index.
 					var areas = map.querySelectorAll('area[href]');
-					if (areas.length === 0) continue;
 
 					// Build a name-to-raw-href map from the image map areas.
 					// These are the original relative hrefs that resolve correctly
@@ -405,7 +407,8 @@
 						i++;
 					}
 					// Use the first area's href as the current entity's relative path
-					currentRawHref = areas[0].getAttribute('href');
+					// (no areas on root entities — the path index covers it).
+					currentRawHref = areas.length ? areas[0].getAttribute('href') : '';
 					chain.push({ rawHref: currentRawHref, name: currentEntity });
 					var currentSiblings = inheritanceSiblings[currentEntity];
 					if (currentSiblings && currentSiblings.length !== 0 && i === areas.length) {
