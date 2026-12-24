@@ -612,6 +612,79 @@
 				var docRootUrl = location.origin + docRootPath + '/';
 			var baseFetch = function (path) { return docRootPath + path; };
 
+			// Full URL of this shell page without any hash. Shareable "open in
+			// new tab" hrefs are built on top of it (shell URL + SPA hash route).
+			var shellUrl = location.href.split('#')[0];
+
+			/** True if the href was already rewritten by makeLinksShareable. */
+			function isRewrittenHref(href) {
+				return href.indexOf(shellUrl + '#') === 0;
+			}
+
+			/** True for absolute URLs pointing outside this site. */
+			function isExternalHref(href) {
+				if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(href)) return false;
+				try { return new URL(href).origin !== location.origin; } catch (e) { return true; }
+			}
+
+			/**
+			 * True for clicks the browser should handle natively (new tab /
+			 * new window / background tab): modifier click or non-primary button.
+			 */
+			function wantsNativeOpen(event) {
+				return event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey;
+			}
+
+			/**
+			 * Build the full shell-page URL that opens the given doc-root-relative
+			 * page (plus optional in-page fragment) inside the SPA: exactly the
+			 * URL a new tab or new window must load.
+			 */
+			function toShellUrl(rootPath, frag) {
+				return shellUrl + '#' + encodeURIComponent(rootPath + (frag ? '#' + frag : ''));
+			}
+
+			/**
+			 * Make every local link in a container shareable: rewrite a[href] and
+			 * area[href] to a full shell SPA URL (see toShellUrl). Injected pane
+			 * content keeps its original relative hrefs (e.g.
+			 * "../../ifc.../lexical/x.htm"), which the browser resolves against
+			 * the shell page URL — fine for intercepted left clicks (resolved via
+			 * normalizeHref) but broken for everything the browser resolves
+			 * natively: middle click, ctrl/shift click, "Open link in
+			 * new tab/window", copy link address. Those produced 404s because the
+			 * relative path escaped the docs tree. Rewritten hrefs work natively
+			 * everywhere, under file:// and http(s):// alike; plain left clicks on
+			 * them stay same-document hash navigations, so handleHashNavigation
+			 * remains the single render path. Also strips the frameset-era target
+			 * attributes: injected pages have no "info"/"index" frames to target,
+			 * and an unknown target would make the browser open a new tab on a
+			 * plain click.
+			 */
+			function makeLinksShareable(container) {
+				if (!container) return;
+				var links = container.querySelectorAll('a[href], area[href]');
+				for (var i = 0; i < links.length; i++) {
+					var el = links[i];
+					var raw = el.getAttribute('href');
+					if (!raw || /^\s*(?:javascript|mailto|tel):/i.test(raw)) continue;
+					if (isRewrittenHref(raw)) continue; // idempotent across re-runs
+					if (isExternalHref(raw)) continue; // external: native new tab is correct
+					var fragMatch = /#(.+)$/.exec(raw);
+					var frag = fragMatch ? fragMatch[1] : '';
+					var rootPath = normalizeHref(raw, el);
+					if (!rootPath && frag) {
+						// Fragment-only href: the target is the pane's own loaded page.
+						var paneBase = el.closest('.sidebar') ? sidebarBaseUrl
+							: el.closest('.content-area') ? contentBaseUrl : '';
+						if (paneBase) rootPath = normalizeHref(paneBase, el);
+					}
+					if (!rootPath) continue;
+					el.setAttribute('href', toShellUrl(rootPath, frag));
+					el.removeAttribute('target');
+				}
+			}
+
 			/**
 			 * Normalize a relative href to a document-root-relative path.
 			 * Resolves against the document root URL, strips the docRootPath prefix
@@ -772,6 +845,9 @@
 						var menu = doc.querySelector('.menu');
 						if (menu) {
 							sidebar.innerHTML = '<div class="menu">' + menu.innerHTML + '</div>';
+							// Sidebar hrefs are relative to schema/toc-#.htm; make them
+							// shareable so native new-tab/copy-link resolves correctly.
+							makeLinksShareable(sidebar);
 						} else {
 							sidebar.innerHTML = '<div class="credits"><p class="small"></p></div>';
 						}
@@ -1096,6 +1172,11 @@
 							try { imgs[i].setAttribute('src', new URL(src, contentBaseUrl).href); } catch(e) {}
 						}
 
+						// Rewrite local links to shareable shell SPA URLs so
+						// middle-click / "Open in new tab" / copy-link work (the raw
+						// relative hrefs would resolve against the shell and 404).
+						makeLinksShareable(contentArea);
+
 						// Cache extracted body text for search snippet generation
 						textCache.set(href, stripHtml(html));
 
@@ -1106,6 +1187,9 @@
 						loadInheritanceIndex(function () {
 							if (nav !== navSeq) return; // page changed while indexes loaded
 							replaceInheritanceImageMaps();
+							// The tiered inheritance diagrams inject fresh anchors —
+							// rewrite them shareable too.
+							makeLinksShareable(contentArea);
 							// Scroll sidebar to the current section after everything is rendered
 							scrollToSidebarAnchor(sidebarAnchor);
 							// Scroll content to any target fragment (bibliography entries etc.)
@@ -1267,9 +1351,15 @@
 				// base instead of the loaded content page URL).
 				var target = event.target.closest('.content-area a[href], .content-area area[href]');
 				if (!target) return;
+				var rawHref = target.getAttribute('href');
+				// Native handling (no preventDefault) for: modifier/non-primary
+				// clicks — new tab or window opens the full shareable SPA URL;
+				// external links — must leave the site natively; rewritten links —
+				// the native same-document hash navigation already goes through the
+				// hashchange → handleHashNavigation single render path.
+				if (wantsNativeOpen(event) || isExternalHref(rawHref) || isRewrittenHref(rawHref)) return;
 				event.preventDefault();
 				var seq = ++clickSeq;
-				var rawHref = target.getAttribute('href');
 				var fragMatch = /#(.+)$/.exec(rawHref);
 				var href = normalizeHref(rawHref, target);
 				// Resolve link/ redirect pages to actual content paths
@@ -1295,12 +1385,15 @@
 				var link = event.target.closest('.listing-link');
 				if (!link) return;
 				if (link.closest('.sidebar') || link.closest('.content-area')) {
-					event.preventDefault();
+					// Sidebar and content links have their own handlers. Do NOT
+					// preventDefault here: their native pass-throughs (new tab,
+					// rewritten hash links) bubble through and must not be cancelled.
 					return;
 				}
+				var href = link.getAttribute('href');
+				if (wantsNativeOpen(event) || isExternalHref(href) || isRewrittenHref(href)) return;
 				event.preventDefault();
-				var href = normalizeHref(link.getAttribute('href'), link);
-				navigateTo(href);
+				navigateTo(normalizeHref(href, link));
 			});
 
 			/**
@@ -1309,9 +1402,12 @@
 			sidebar.addEventListener('click', function (event) {
 				var link = event.target.closest('.sidebar a[href]');
 				if (!link) return;
+				var href = link.getAttribute('href');
+				// See the content-area handler: modifier clicks and rewritten
+				// shareable hrefs are handled natively by the browser.
+				if (wantsNativeOpen(event) || isExternalHref(href) || isRewrittenHref(href)) return;
 				event.preventDefault();
-				var href = normalizeHref(link.getAttribute('href'), link);
-				navigateTo(href);
+				navigateTo(normalizeHref(href, link));
 			});
 
 			/**
@@ -1386,6 +1482,10 @@
 
 			// Listen for hash changes (browser back/forward)
 			window.addEventListener('hashchange', handleHashNavigation);
+
+			// Top-bar links are static shell markup — rewrite once at startup so
+			// they too open the SPA (with sidebar) in a new tab/window.
+			makeLinksShareable(tocGrid);
 
 			// Handle initial load
 			handleHashNavigation();
