@@ -440,7 +440,9 @@
 					currentRawHref = areas.length ? areas[0].getAttribute('href') : '';
 					chain.push({ rawHref: currentRawHref, name: currentEntity });
 					var currentSiblings = inheritanceSiblings[currentEntity];
-					if (currentSiblings && currentSiblings.length !== 0 && i === areas.length) {
+					// Always add a child to force the child tier to render. Root entities
+					// have no parent to walk, so i never reaches areas.length here.
+					if (currentSiblings && currentSiblings.length !== 0) {
 						chain.push({ rawHref: currentRawHref, name: currentSiblings[0] });
 					}
 
